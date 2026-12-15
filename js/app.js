@@ -1406,8 +1406,6 @@
     if (info && !info.private) return `${repo} is public, so anyone could read your notes. Sync is paused. Make it private, or disconnect and connect your private data repo.`;
     return '';
   }
-  let syncRepoChecked = '';
-
   function setSyncStatus(text, state) {
     const el = $('#syncStatus');
     if (!el) return;
@@ -1513,11 +1511,10 @@
     let result = { ok: true, changed: 0 };
     try {
       await flushNow();
-      if (syncRepoChecked !== syncCfg.repo) {
-        const problem = dataRepoProblem(syncCfg.repo, await HLX.GitHubStore.repoInfo(syncCfg));
-        if (problem) { const e = new Error(problem); e.plain = true; throw e; }
-        syncRepoChecked = syncCfg.repo;
-      }
+      // Recheck repository visibility and GitHub Pages status before every remote read/write.
+      // A repo can become public or enable Pages while this app remains open.
+      const problem = dataRepoProblem(syncCfg.repo, await HLX.GitHubStore.repoInfo(syncCfg));
+      if (problem) { const e = new Error(problem); e.plain = true; throw e; }
       for (let attempt = 0; attempt < 3; attempt++) {
         const remote = await HLX.GitHubStore.read(syncCfg);
         const firstSync = !syncCfg.lastSync;
