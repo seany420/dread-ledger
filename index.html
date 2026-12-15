@@ -29,6 +29,7 @@
       <a href="#/stats" data-nav="stats">Stats</a>
       <a href="#/settings" data-nav="settings">Settings</a>
     </nav>
+    <button class="sync-pill" id="syncStatus" hidden title="Sync status"></button>
     <button class="icon-btn" id="themeBtn" title="Toggle light/dark" aria-label="Toggle light or dark theme">◐</button>
   </header>
   <div id="banner"></div>
@@ -41,7 +42,9 @@
   <script src="js/db.js"></script>
   <script src="js/sources.js"></script>
   <script src="js/export.js"></script>
+  <script src="js/sync.js"></script>
   <script src="js/app.js"></script>
+  <script src="js/dictation.js"></script>
   <script>
     if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   </script>

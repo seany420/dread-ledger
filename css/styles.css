@@ -251,3 +251,53 @@ label { display: block; font-weight: 500; margin-bottom: 4px; }
   .topbar { padding-top: max(10px, env(safe-area-inset-top)); }
   main { padding-bottom: max(80px, env(safe-area-inset-bottom)); }
 }
+.sync-pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; color: var(--muted); background: transparent; flex-shrink: 0; }
+.sync-pill[data-state="ok"]::before { content: "● "; color: var(--ok); }
+.sync-pill[data-state="busy"]::before { content: "● "; color: var(--warn); }
+.sync-pill[data-state="error"] { color: var(--accent); border-color: var(--accent); }
+@media (max-width: 640px) { .sync-pill { margin-left: auto; } .sync-pill:not([hidden]) + #themeBtn { margin-left: 0; } }
+
+/* Dictation */
+.mic-wrap { position: relative; display: block; }
+.mic-wrap textarea { padding-right: 50px; }
+.mic-btn { position: absolute; right: 8px; bottom: 10px; width: 36px; height: 36px; padding: 0; justify-content: center; border-radius: 50%; background: var(--surface-2); color: var(--muted); }
+.mic-btn:hover { color: var(--text); }
+.mic-btn.on { background: var(--accent); border-color: var(--accent); color: #fff; animation: mic-pulse 1.3s ease-in-out infinite; }
+@keyframes mic-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(196, 42, 54, 0.55); } 50% { box-shadow: 0 0 0 9px rgba(196, 42, 54, 0); } }
+@media (prefers-reduced-motion: reduce) { .mic-btn.on { animation: none; } }
+#dictBar { position: fixed; left: 50%; transform: translateX(-50%); bottom: max(14px, env(safe-area-inset-bottom)); z-index: 55; width: min(560px, calc(100% - 24px)); display: flex; gap: 10px; align-items: center; padding: 10px 12px; background: var(--surface); border: 1px solid var(--accent); border-radius: 12px; box-shadow: var(--shadow); }
+#dictBar .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); flex-shrink: 0; animation: mic-pulse 1.3s infinite; }
+#dictBar .dict-text { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 13px; }
+#dictBar .dict-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#dictBar .dict-text span { color: var(--muted); font-size: 12px; }
+
+/* Talk it through */
+.talk-cta { display: flex; gap: 14px; align-items: center; width: 100%; text-align: left; white-space: normal; padding: 14px 16px; margin: 24px 0 4px; border: 1px solid var(--accent); background: var(--accent-soft); border-radius: var(--radius); }
+.talk-cta strong { display: block; font: 700 17px var(--serif); margin-bottom: 2px; }
+.talk-icon { font-size: 26px; }
+body.interviewing { overflow: hidden; }
+#interview { position: fixed; inset: 0; z-index: 70; background: var(--bg); display: flex; flex-direction: column; padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); max-width: 720px; margin: 0 auto; overflow-y: auto; }
+#interview .iv-top { display: flex; align-items: center; gap: 10px; }
+.iv-toggle { display: flex; gap: 6px; align-items: center; margin: 0; font-weight: 400; }
+.iv-progress { height: 4px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }
+.iv-progress span { display: block; height: 100%; background: var(--accent); transition: width 0.25s; }
+#interview h2 { font-size: clamp(26px, 7vw, 34px); margin: 18px 0 8px; }
+.iv-prompt { font-size: 18px; line-height: 1.5; color: var(--muted); }
+.iv-state { display: flex; align-items: center; gap: 8px; font-size: 14px; margin: 6px 0 10px; color: var(--muted); }
+.iv-state .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); animation: mic-pulse 1.3s infinite; }
+.iv-state[data-state="speaking"] .dot { background: var(--warn); animation: none; }
+.iv-answer { flex: 1; min-height: 140px; overflow-y: auto; white-space: pre-wrap; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; font-size: 17px; line-height: 1.55; }
+.iv-answer.empty { color: var(--muted); font-style: italic; }
+.iv-help { margin: 10px 0; }
+.iv-buttons { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.iv-buttons button { justify-content: center; padding: 14px 6px; font-size: 15px; }
+.meter { height: 10px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin-top: 10px; }
+.meter span { display: block; height: 100%; width: 0; background: var(--ok); transition: width 0.08s linear; }
+button.iv-state { background: transparent; border: 0; padding: 4px 0; width: 100%; justify-content: flex-start; white-space: normal; text-align: left; }
+.iv-fix { margin-left: auto; font-size: 12px; color: var(--muted); text-decoration: underline; }
+
+/* Decade tags */
+.dtag { display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: 0.02em; padding: 1px 6px; margin-right: 6px; border-radius: 4px; background: var(--accent-soft); color: var(--text); text-decoration: none; vertical-align: 1px; }
+.decade-chips { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 6px; margin-bottom: 12px; scrollbar-width: thin; }
+.decade-chips .chip { white-space: nowrap; flex-shrink: 0; }
+.decade-chips .chip .muted { font-size: 11px; }

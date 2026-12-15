@@ -13,6 +13,8 @@ HL.Export = (function () {
     return { S, q: S.settings.template, scores: S.settings.scoreDims, ranked: S.settings.ranked };
   }
 
+  const decadeOf = (m) => (m && m.year ? Math.floor(m.year / 10) * 10 : null);
+
   function rankOf(m) {
     const r = HL.state.settings.ranked.indexOf(m.id);
     return r >= 0 ? r + 1 : null;
@@ -47,17 +49,19 @@ HL.Export = (function () {
   }
 
   function answer(m, id) {
-    return (m.answers && m.answers[id]) || '';
+    const a = m.answers || {};
+    if (has(a[id])) return a[id];
+    return (HL.MERGED_FROM[id] || []).map((k) => a[k]).filter(has).join('\n\n');
   }
 
   // Questions that aren't part of the default set still need a home in exports.
   function customQuestions() {
-    const known = new Set(HL.DEFAULT_QUESTIONS.map((q) => q.id));
+    const known = new Set([...HL.DEFAULT_QUESTIONS, ...HL.RETIRED_QUESTIONS].map((q) => q.id));
     return ctx().q.filter((q) => !known.has(q.id));
   }
 
   function labelFor(id) {
-    const q = ctx().q.find((x) => x.id === id);
+    const q = ctx().q.find((x) => x.id === id) || [...HL.DEFAULT_QUESTIONS, ...HL.RETIRED_QUESTIONS].find((x) => x.id === id);
     return q ? q.label : id;
   }
 
@@ -86,7 +90,7 @@ HL.Export = (function () {
 
   function factBox(m) {
     const rows = [
-      ['Year', m.year], ['Director', list(m.directors)], ['Writers', list(m.writers)],
+      ['Year', m.year], ['Decade', decadeOf(m) ? decadeOf(m) + 's' : ''], ['Director', list(m.directors)], ['Writers', list(m.writers)],
       ['Starring', list((m.cast || []).slice(0, 6).map(stripChar))], ['Runtime', m.runtime ? m.runtime + ' min' : ''],
       ['Country', list(m.countries)], ['Subgenre', list((m.subgenres || []).map((s) => HL.SUBGENRES[s] || s))]
     ].filter((r) => has(r[1]));
@@ -106,7 +110,7 @@ HL.Export = (function () {
       const sl = scoreLine(m);
       if (sl && o.scores !== false) md += `*${sl}*\n\n`;
     }
-    const order = ['gut', 'context', 'premise', 'monster', 'scene', 'coping', 'burnout', 'system', 'nihilism', 'room', 'craft', 'takeaway'];
+    const order = ['gut', 'premise', 'monster', 'scene', 'clinic', 'survive', 'craft'];
     for (const id of order) {
       if (!o.spoilers && id === 'scene' && has(answer(m, id))) md += '*Spoilers below.*\n\n';
       md += section(labelFor(id), answer(m, id));
@@ -116,7 +120,8 @@ HL.Export = (function () {
     md += section('Critique', m.critique);
     md += section(labelFor('warnings'), [answer(m, 'warnings'), m.contentNotes].filter(has).join('\n\n'));
     if (o.factbox !== false) md += section('The file', factBox(m));
-    if (m.lenses && m.lenses.length) md += `*Filed under: ${m.lenses.map(lensName).join(', ')}.*\n`;
+    const filed = [decadeOf(m) ? decadeOf(m) + 's' : '', ...(m.lenses || []).map(lensName)].filter(Boolean);
+    if (filed.length) md += `*Filed under: ${filed.join(', ')}.*\n`;
     return md.trim() + '\n';
   }
 
@@ -126,15 +131,11 @@ HL.Export = (function () {
     let md = `# ${m.title}${lens.length ? ` and ${lens[0].toLowerCase()}` : ''}\n\n`;
     md += `*Working title. ${m.title} (${m.year || 'n.d.'}), ${list(m.directors) || 'director unknown'}.*\n\n`;
     md += `## Opening scene\n\n${T(answer(m, 'gut'), 'open in the body. Where were you, what did your chest do?')}\n\n`;
-    if (has(answer(m, 'context'))) md += `${answer(m, 'context').trim()}\n\n`;
     md += `## The claim\n\n${T(answer(m, 'monster'), 'what the monster really is, stated as a claim you can defend')}\n\n`;
     md += `## Evidence from the film\n\n${T(answer(m, 'scene'), 'the scene that proves the claim')}\n\n`;
-    if (has(answer(m, 'coping'))) md += `${answer(m, 'coping').trim()}\n\n`;
-    md += `## The clinical turn\n\n${T(answer(m, 'room'), 'bring it into the exam room')}\n\n`;
-    if (has(answer(m, 'burnout'))) md += `${answer(m, 'burnout').trim()}\n\n`;
-    if (has(answer(m, 'system'))) md += `${answer(m, 'system').trim()}\n\n`;
+    md += `## The clinical turn\n\n${T(answer(m, 'clinic'), 'bring it into the exam room')}\n\n`;
     md += lensNotes(m);
-    md += `## What survives\n\n${T(answer(m, 'nihilism'), 'the optimistic nihilist turn: what meaning gets made anyway')}\n\n`;
+    md += `## What survives\n\n${T(answer(m, 'survive'), 'the optimistic nihilist turn: what meaning gets made anyway')}\n\n`;
     if (has(m.critique)) md += `## Critique\n\n${m.critique.trim()}\n\n`;
     md += `## Ending image\n\n${T(answer(m, 'takeaway') || answer(m, 'verdict'), 'end on a concrete image or a blunt binary')}\n\n`;
     const refs = refsFor(m.lenses || []);
@@ -152,15 +153,12 @@ HL.Export = (function () {
     const wpm = 150;
     const segs = [
       { t: 'Cold open', ids: ['verdict', 'gut'], min: 1 },
-      { t: 'Intro and where I watched it', ids: ['context'], min: 2 },
       { t: 'The setup (spoiler-light)', ids: ['premise'], min: 2, facts: true },
       { t: 'Spoiler warning, then: the monster, really', ids: ['monster', 'scene'], min: 5 },
-      { t: 'Clinical segment', ids: ['coping', 'room'], min: 5 },
-      { t: 'Burnout and the system', ids: ['burnout', 'system'], min: 4 },
-      { t: 'The optimistic nihilist turn', ids: ['nihilism'], min: 3 },
+      { t: 'Clinical segment: who burns out, who breaks', ids: ['clinic'], min: 8 },
+      { t: 'The optimistic nihilist turn and take it home', ids: ['survive'], min: 4 },
       { t: 'Craft talk', ids: ['craft'], min: 3, critique: true },
-      { t: 'Rating, rank, and who should watch', ids: ['warnings'], min: 2, rating: true },
-      { t: 'Take it home (outro)', ids: ['takeaway'], min: 1 }
+      { t: 'Rating, rank, and who should watch', ids: ['warnings'], min: 2, rating: true }
     ];
     let md = `# Episode: ${m.title}${m.year ? ` (${m.year})` : ''}\n\n`;
     if (o.show) md += `*${o.show}*\n\n`;
@@ -197,7 +195,7 @@ HL.Export = (function () {
     const v = answer(m, 'verdict');
     if (has(v)) out.push(`${m.title} (${m.year}): ${v.trim()}`);
     const first = (s) => (has(s) ? s.trim().split(/(?<=[.!?])\s+/)[0] : '');
-    for (const id of ['monster', 'burnout', 'nihilism', 'room', 'takeaway']) {
+    for (const id of ['monster', 'clinic', 'survive']) {
       const f = first(answer(m, id));
       if (f) out.push(`${f} #${m.title.replace(/[^A-Za-z0-9]/g, '')} #horror`);
     }
@@ -268,13 +266,16 @@ ${has(m.critique) ? '## My critique\n' + m.critique.trim() : ''}
     return md.trim() + '\n';
   }
 
-  function rankedList(n) {
+  // decade: 1980 for "my 1980s rankings", or 0 for everything.
+  function rankedList(n, decade) {
     const S = HL.state;
-    const ids = S.settings.ranked.slice(0, n || undefined);
-    let md = `# My horror rankings${n ? `: top ${ids.length}` : ''}\n\n*${S.settings.ranked.length} films ranked as of ${new Date().toLocaleDateString()}.*\n\n`;
+    const all = S.settings.ranked.filter((id) => S.movies.has(id));
+    const pool = decade ? all.filter((id) => decadeOf(S.movies.get(id)) === decade) : all;
+    const ids = pool.slice(0, n || undefined);
+    const what = decade ? `${decade}s horror` : 'horror';
+    let md = `# My ${what} rankings${n ? `: top ${ids.length}` : ''}\n\n*${pool.length} ${decade ? `${decade}s ` : ''}films ranked as of ${new Date().toLocaleDateString()}.*\n\n`;
     ids.forEach((id, i) => {
       const m = S.movies.get(id);
-      if (!m) return;
       md += `${i + 1}. **${m.title}** (${m.year || 'n.d.'})${m.rating != null ? `, ${m.rating}/10` : ''}${has(answer(m, 'verdict')) ? `. ${answer(m, 'verdict').trim()}` : ''}\n`;
     });
     return md.trim() + '\n';
@@ -288,8 +289,8 @@ ${has(m.critique) ? '## My critique\n' + m.critique.trim() : ''}
 
   function csv(ms) {
     const S = HL.state.settings;
-    const head = ['Title', 'Year', 'Directors', 'Status', 'Rating10', 'Rank', 'WatchDates', 'Subgenres', 'Lenses', 'Pipeline', 'Verdict', ...S.scoreDims.map((d) => d.label), ...S.template.map((q) => q.label), 'Critique', 'TMDB', 'IMDb', 'Wikidata'];
-    const rows = ms.map((m) => [m.title, m.year, m.directors, m.status, m.rating, rankOf(m), m.watchDates, m.subgenres, (m.lenses || []).map(lensName), HL.PIPELINE[m.pipeline] || '', answer(m, 'verdict'),
+    const head = ['Title', 'Year', 'Decade', 'Directors', 'Status', 'Rating10', 'Rank', 'WatchDates', 'Subgenres', 'Lenses', 'Pipeline', 'Verdict', ...S.scoreDims.map((d) => d.label), ...S.template.map((q) => q.label), 'Critique', 'TMDB', 'IMDb', 'Wikidata'];
+    const rows = ms.map((m) => [m.title, m.year, decadeOf(m) ? decadeOf(m) + 's' : '', m.directors, m.status, m.rating, rankOf(m), m.watchDates, m.subgenres, (m.lenses || []).map(lensName), HL.PIPELINE[m.pipeline] || '', answer(m, 'verdict'),
       ...S.scoreDims.map((d) => (m.scores || {})[d.id] || ''), ...S.template.map((q) => answer(m, q.id)), m.critique, m.tmdbId, m.imdbId, m.wikidataId]);
     return [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\n');
   }

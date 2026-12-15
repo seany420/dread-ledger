@@ -145,22 +145,30 @@
     }
     if (fresh.length) await HLX.DB.putMany(fresh);
     S.settings.seedVersion = HLX.SEED_VERSION;
-    await saveSettings();
+    await saveSettings(true);
   }
 
   const pendingSaves = new Map();
-  const flushSaves = debounce(async () => {
+  async function flushNow() {
     const list = [...pendingSaves.values()];
     pendingSaves.clear();
     if (list.length) await HLX.DB.putMany(list);
-  }, 400);
+  }
+  const flushSaves = debounce(flushNow, 400);
 
+  // quiet = background info update (fetched details). Those don't count as your edits and don't sync.
   function saveMovie(m, quiet) {
-    m.updatedAt = Date.now();
+    if (!quiet) {
+      m.updatedAt = Date.now();
+      m.personal = true;
+    }
     S.movies.set(m.id, m);
     pendingSaves.set(m.id, m);
     flushSaves();
-    if (!quiet) updateSavedIndicator();
+    if (!quiet) {
+      updateSavedIndicator();
+      scheduleSync();
+    }
   }
 
   function updateSavedIndicator() {
@@ -168,11 +176,22 @@
     if (el) el.textContent = 'Saved ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
 
-  async function saveSettings() {
+  // localOnly = bookkeeping that shouldn't sync (seed version, last backup, last import).
+  async function saveSettings(localOnly) {
+    if (!localOnly) {
+      S.settings.updatedAt = Date.now();
+      scheduleSync();
+    }
     await HLX.DB.setMeta('settings', S.settings);
   }
 
   async function deleteMovie(id) {
+    const m = S.movies.get(id);
+    if (m && m.personal) {
+      tombstones[id] = Date.now();
+      await HLX.DB.setMeta('tombstones', tombstones);
+    }
+    pendingSaves.delete(id);
     S.movies.delete(id);
     S.settings.ranked = S.settings.ranked.filter((x) => x !== id);
     await HLX.DB.del(id);
@@ -247,8 +266,34 @@
   }
 
   const subLabel = (s) => HLX.SUBGENRES[s] || s;
+  const decadeOf = (m) => (m && m.year ? Math.floor(m.year / 10) * 10 : null);
+  const decadeName = (d) => d + 's';
+  // Position among your ranked films from the same decade.
+  const decadeRankOf = (m) => {
+    const d = decadeOf(m);
+    if (!d || !rankOf(m.id)) return null;
+    const same = S.settings.ranked.filter((id) => decadeOf(S.movies.get(id)) === d);
+    return { pos: same.indexOf(m.id) + 1, of: same.length, d };
+  };
+  // Bring the selected decade into view in the sideways-scrolling chip row.
+  function centerDecade() {
+    $$('.decade-chips').forEach((row) => {
+      const on = row.querySelector('.chip.on');
+      if (on) row.scrollLeft = on.offsetLeft - row.offsetLeft - (row.clientWidth - on.offsetWidth) / 2;
+    });
+  }
+
+  function decadeChips(counts, current, attr) {
+    return `<div class="chips decade-chips" role="group" aria-label="Filter by decade">
+      <button class="chip ${!current ? 'on' : ''}" ${attr}="">All decades</button>
+      ${counts.map(([d, n]) => `<button class="chip ${+current === d ? 'on' : ''}" ${attr}="${d}">${decadeName(d)} <span class="muted">${n}</span></button>`).join('')}
+    </div>`;
+  }
   const rankOf = (id) => { const i = S.settings.ranked.indexOf(id); return i >= 0 ? i + 1 : null; };
-  const answeredCount = (m) => S.settings.template.filter((q) => has(m.answers[q.id])).length;
+  // A merged question with no answer of its own shows the answers to the questions it replaced
+  // (HLX.MERGED_FROM), so films answered under the longer list still read as answered.
+  const shownAnswer = (m, id) => (has(m.answers[id]) ? m.answers[id] : (HLX.MERGED_FROM[id] || []).map((k) => m.answers[k]).filter(has).join('\n\n'));
+  const answeredCount = (m) => S.settings.template.filter((q) => has(shownAnswer(m, q.id))).length;
 
   // ---------- Router ----------
   const routes = {};
@@ -271,7 +316,7 @@
   function renderBanner() {
     const seen = [...S.movies.values()].filter((m) => m.status === 'seen' || answeredCount(m)).length;
     const last = S.settings.lastBackup;
-    const stale = seen >= 3 && (!last || Date.now() - last > 14 * 864e5);
+    const stale = seen >= 3 && !syncCfg && (!last || Date.now() - last > 14 * 864e5);
     $('#banner').innerHTML = stale ? `<div class="note"><span>Your writing lives in this browser only. ${last ? 'Last backup ' + new Date(last).toLocaleDateString() + '.' : 'No backup yet.'}</span><span class="spacer"></span><button class="btn-sm btn-primary" id="bannerBackup">Download backup</button></div>` : '';
     const b = $('#bannerBackup');
     if (b) b.onclick = backup;
@@ -316,7 +361,9 @@
   }
 
   routes.library = function () {
-    const decades = [...new Set([...S.movies.values()].map((m) => m.year && Math.floor(m.year / 10) * 10).filter(Boolean))].sort();
+    const dCount = new Map();
+    for (const m of S.movies.values()) { const d = decadeOf(m); if (d) dCount.set(d, (dCount.get(d) || 0) + 1); }
+    const decades = [...dCount.entries()].sort((a, b) => a[0] - b[0]);
     const total = S.movies.size;
     const seen = [...S.movies.values()].filter((m) => m.status === 'seen').length;
     $('#main').innerHTML = `
@@ -334,15 +381,21 @@
           ${[['all', 'All films'], ['seen', 'Seen'], ['watchlist', 'Want to watch'], ['unseen', 'Not seen'], ['writing', 'Seen, not published'], ['unranked', 'Seen, not ranked']].map(([v, l]) => `<option value="${v}" ${lib.status === v ? 'selected' : ''}>${l}</option>`).join('')}
         </select>
         <select id="sub"><option value="">All subgenres</option>${Object.entries(HLX.SUBGENRES).map(([k, v]) => `<option value="${k}" ${lib.sub === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
-        <select id="decade"><option value="">All decades</option>${decades.map((d) => `<option value="${d}" ${+lib.decade === d ? 'selected' : ''}>${d}s</option>`).join('')}</select>
         <select id="lens"><option value="">All lenses</option>${HLX.LENSES.map((l) => `<option value="${l.id}" ${lib.lens === l.id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select>
         <select id="sort">${[['popular', 'Sort: Seen, then popular'], ['title', 'Title A-Z'], ['newest', 'Newest'], ['oldest', 'Oldest'], ['rating', 'My rating'], ['rank', 'My rank'], ['updated', 'Recently edited']].map(([v, l]) => `<option value="${v}" ${lib.sort === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
         <button id="viewBtn" class="btn-ghost" title="Grid or list">${lib.view === 'grid' ? '☰ List' : '▦ Grid'}</button>
       </div>
+      ${decadeChips(decades, lib.decade, 'data-decade')}
       <div id="results"></div>`;
     const rerender = () => { lsSet('dl-lib', Object.assign({}, lib, { limit: undefined })); renderResults(); };
     $('#q').oninput = debounce((e) => { lib.q = e.target.value; lib.limit = 60; rerender(); }, 160);
-    for (const id of ['status', 'sub', 'decade', 'lens', 'sort']) $('#' + id).onchange = (e) => { lib[id] = e.target.value; lib.limit = 60; rerender(); };
+    $$('[data-decade]').forEach((b) => (b.onclick = () => {
+      lib.decade = b.dataset.decade;
+      $$('[data-decade]').forEach((x) => x.classList.toggle('on', x === b));
+      lib.limit = 60; rerender();
+    }));
+    centerDecade();
+    for (const id of ['status', 'sub', 'lens', 'sort']) $('#' + id).onchange = (e) => { lib[id] = e.target.value; lib.limit = 60; rerender(); };
     $('#viewBtn').onclick = () => { lib.view = lib.view === 'grid' ? 'list' : 'grid'; routes.library(); };
     $('#addBtn').onclick = addFilmModal;
     $('#randomBtn').onclick = () => {
@@ -372,7 +425,7 @@
           ${m.status !== 'seen' ? `<button data-q="seen" data-id="${esc(m.id)}" title="Mark seen">✓ Seen</button>` : ''}
           ${m.status === 'unseen' ? `<button data-q="watchlist" data-id="${esc(m.id)}" title="Add to watchlist">+ List</button>` : ''}
         </div>
-        <div class="meta"><div class="t">${esc(m.title)}</div><div class="s">${esc(m.year || '')}${m.directors && m.directors.length ? ' · ' + esc(m.directors[0]) : ''}</div></div>
+        <div class="meta"><div class="t">${esc(m.title)}</div><div class="s">${decadeOf(m) ? `<span class="dtag">${decadeName(decadeOf(m))}</span>` : ''}${m.directors && m.directors.length ? esc(m.directors[0]) : esc(m.year || '')}</div></div>
       </a>`;
     };
     const row = (m) => {
@@ -380,7 +433,7 @@
       return `<a class="mrow" href="#/m/${encodeURIComponent(m.id)}">
         ${m.poster ? `<img class="thumb" src="${esc(m.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<div class="thumb"></div>'}
         <div><div style="font-weight:600">${esc(m.title)} <span class="muted">(${esc(m.year || 'n.d.')})</span></div>
-          <div class="muted small">${esc((m.directors || []).join(', '))}${m.subgenres && m.subgenres.length ? ' · ' + esc(m.subgenres.map(subLabel).join(', ')) : ''}</div></div>
+          <div class="muted small">${decadeOf(m) ? `<span class="dtag">${decadeName(decadeOf(m))}</span>` : ''}${esc((m.directors || []).join(', '))}${m.subgenres && m.subgenres.length ? ' · ' + esc(m.subgenres.map(subLabel).join(', ')) : ''}</div></div>
         <div class="row" style="gap:6px">${m.status === 'seen' ? '<span class="badge seen">Seen</span>' : m.status === 'watchlist' ? '<span class="badge watchlist">Watch</span>' : ''}${r ? `<span class="badge">#${r}</span>` : ''}${m.rating != null ? `<strong>${m.rating}</strong>` : ''}</div>
       </a>`;
     };
@@ -433,7 +486,7 @@
       const ex = findExisting({ title: title(), year: year() });
       if (ex) { close(); location.hash = '#/m/' + encodeURIComponent(ex.id); return toast('Already in your library'); }
       const m = newMovie({ id: 'm-' + slug(title()) + '-' + uid(), title: title(), year: year() });
-      S.movies.set(m.id, m); indexMovie(m); await HLX.DB.put(m);
+      indexMovie(m); saveMovie(m); await flushNow();
       close(); location.hash = '#/m/' + encodeURIComponent(m.id);
     };
     $('#afSearch', el).onclick = async () => {
@@ -457,6 +510,7 @@
           const r = results[+b.dataset.i];
           await mergeRecords([r]);
           const m = findExisting(r);
+          saveMovie(m);
           close();
           location.hash = '#/m/' + encodeURIComponent(m.id);
         }));
@@ -541,7 +595,7 @@
         <div>
           <h1>${esc(m.title)} <span class="muted" style="font-weight:500">${esc(m.year || '')}</span></h1>
           ${m.tagline ? `<p class="muted" style="font-style:italic">${esc(m.tagline)}</p>` : ''}
-          <div class="chips" style="margin-bottom:8px">${(m.subgenres || []).map((s) => `<span class="chip">${esc(subLabel(s))}</span>`).join('')}</div>
+          <div class="chips" style="margin-bottom:8px">${decadeOf(m) ? `<a class="chip on" href="#/decade/${decadeOf(m)}" title="See every ${decadeName(decadeOf(m))} film">${decadeName(decadeOf(m))}</a>` : ''}${(m.subgenres || []).map((s) => `<span class="chip">${esc(subLabel(s))}</span>`).join('')}</div>
           ${facts.length ? `<dl class="film-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : '<p class="muted">No details yet.</p>'}
           ${m.overview ? `<p>${esc(m.overview)}</p>` : ''}
           ${m.plot ? `<details><summary class="muted">Full plot (spoilers)</summary><p class="plot small">${esc(m.plot)}</p></details>` : ''}
@@ -576,7 +630,7 @@
           <div class="row"><h3 style="margin:0">My rating</h3><span class="spacer"></span><span class="rating-big" id="ratingOut">${m.rating != null ? m.rating : '–'}</span><span class="muted">/10</span></div>
           <input type="range" id="rating" min="0" max="10" step="0.5" value="${m.rating != null ? m.rating : 5}" aria-label="Rating out of 10">
           <div class="row small" style="margin:4px 0 14px"><button class="btn-sm btn-ghost" id="clearRating">Clear</button><span class="spacer"></span>
-            ${m.status === 'seen' ? (r0 ? `<span>Ranked <strong>#${r0}</strong> of ${st.ranked.length}</span><button class="btn-sm" id="rerankBtn">Re-place</button>` : '<button class="btn-sm btn-primary" id="rankBtn">Place in my rankings</button>') : '<span class="muted">Mark as seen to rank it</span>'}
+            ${m.status === 'seen' ? (r0 ? `<span>Ranked <strong>#${r0}</strong> of ${st.ranked.length}${decadeRankOf(m) ? `<br><a class="muted" href="#/rank?d=${decadeOf(m)}">#${decadeRankOf(m).pos} of your ${decadeRankOf(m).of} ${decadeName(decadeOf(m))} films</a>` : ''}</span><button class="btn-sm" id="rerankBtn">Re-place</button>` : '<button class="btn-sm btn-primary" id="rankBtn">Place in my rankings</button>') : '<span class="muted">Mark as seen to rank it</span>'}
           </div>
           ${st.scoreDims.map((d) => `<div class="score-row"><span class="small">${esc(d.label)}</span><div class="dots" data-score="${esc(d.id)}">${[1, 2, 3, 4, 5].map((n) => `<button class="${(m.scores[d.id] || 0) >= n ? 'on' : ''}" data-n="${n}">${n}</button>`).join('')}</div></div>`).join('')}
         </div>
@@ -586,10 +640,14 @@
       <div class="chips" id="lensChips">${HLX.LENSES.map((l) => `<button class="chip ${m.lenses.includes(l.id) ? 'on' : ''}" data-l="${l.id}" title="${esc(l.blurb)}">${esc(l.name)}</button>`).join('')}</div>
       <div id="lensBoxes">${lensBoxes(m)}</div>
 
+      <button type="button" class="talk-cta" data-talk>
+        <span class="talk-icon" aria-hidden="true">🎙</span>
+        <span><strong>Talk it through</strong><span class="small muted">I'll read each question out loud and write down what you say. Say "next" to move on.</span></span>
+      </button>
       <div class="section-title"><h2 style="margin:0">The questions</h2><div style="min-width:160px"><div class="small muted" style="text-align:right" id="pctLabel">${answeredCount(m)}/${st.template.length} answered</div><div class="progress"><span id="pctBar" style="width:${pct}%"></span></div></div></div>
       <div id="qs">${st.template.map((q) => `
         <div class="q"><label for="q-${esc(q.id)}">${esc(q.label)}</label><div class="prompt">${esc(q.prompt)}</div>
-        <textarea id="q-${esc(q.id)}" data-qid="${esc(q.id)}" rows="${q.id === 'verdict' ? 2 : 4}">${esc(m.answers[q.id] || '')}</textarea><div class="wc" data-wc="${esc(q.id)}">${HLX.Export.words(m.answers[q.id])} words</div></div>`).join('')}
+        <textarea id="q-${esc(q.id)}" data-qid="${esc(q.id)}" rows="${q.id === 'verdict' ? 2 : 4}">${esc(shownAnswer(m, q.id))}</textarea><div class="wc" data-wc="${esc(q.id)}">${HLX.Export.words(shownAnswer(m, q.id))} words</div></div>`).join('')}
       </div>
 
       <div class="q"><label for="critique" style="font:700 20px var(--serif)">Critique</label><div class="prompt">Free-form. The long version. Draft here.</div><textarea id="critique" rows="12">${esc(m.critique)}</textarea><div class="wc" data-wc="critique">${HLX.Export.words(m.critique)} words</div></div>
@@ -602,6 +660,7 @@
         <a class="btn btn-primary" href="#/studio?f=blog&m=${encodeURIComponent(m.id)}">Write it up</a>
         <a class="btn" href="#/studio?f=podcast&m=${encodeURIComponent(m.id)}">Podcast run sheet</a>
         <a class="btn" href="#/studio?f=prompt&m=${encodeURIComponent(m.id)}">Prompt for Claude</a>
+        <button type="button" class="btn" data-talk>Talk it through</button>
         <span class="spacer"></span><button id="voiceBtn" class="btn-ghost">Voice check</button>
       </div>`;
 
@@ -659,7 +718,7 @@
       if (await confirmBox(`Delete ${m.title}?${work ? ' Your notes on it go too.' : ''}`)) { await deleteMovie(m.id); toast('Deleted'); location.hash = '#/'; }
     };
     $('#voiceBtn').onclick = () => {
-      const text = [...st.template.map((q) => m.answers[q.id] || ''), m.critique, ...Object.values(m.lensNotes || {})].join('\n\n');
+      const text = [...st.template.map((q) => shownAnswer(m, q.id)), m.critique, ...Object.values(m.lensNotes || {})].join('\n\n');
       voiceModal(text);
     };
     // Auto-fetch once for films that have never been enriched.
@@ -754,30 +813,41 @@
     ask();
   }
 
-  routes.rank = function () {
+  routes.rank = function (r) {
     const st = S.settings;
     st.ranked = st.ranked.filter((id) => S.movies.has(id));
-    const ranked = st.ranked.map((id) => S.movies.get(id));
-    const unranked = [...S.movies.values()].filter((m) => m.status === 'seen' && !st.ranked.includes(m.id)).sort((a, b) => (b.rating ?? -1) - (a.rating ?? -1));
+    const dec = r && r.q && r.q.get('d') ? +r.q.get('d') : 0;
+    const inDec = (id) => !dec || decadeOf(S.movies.get(id)) === dec;
+    // Overall positions of the films shown, so moves inside a decade swap real slots.
+    const shownIdx = st.ranked.map((id, i) => i).filter((i) => inDec(st.ranked[i]));
+    const ranked = shownIdx.map((i) => S.movies.get(st.ranked[i]));
+    const unranked = [...S.movies.values()].filter((m) => m.status === 'seen' && !st.ranked.includes(m.id) && inDec(m.id)).sort((a, b) => (b.rating ?? -1) - (a.rating ?? -1));
+    const dCount = new Map();
+    for (const id of st.ranked) { const d = decadeOf(S.movies.get(id)); if (d) dCount.set(d, (dCount.get(d) || 0) + 1); }
+    const label = dec ? `your ${decadeName(dec)} films` : 'films';
     $('#main').innerHTML = `
-      <div class="lib-head"><div><h1 style="margin:0">Rankings</h1><div class="muted small">${ranked.length} ranked. Drag to reorder, or use the arrows.</div></div>
-        <div class="row"><button id="byRating">Sort by my rating</button><a class="btn" href="#/studio?f=ranked">Export list</a></div></div>
-      ${unranked.length ? `<div class="card" style="margin-bottom:18px"><h3>Seen but not ranked (${unranked.length})</h3><p class="muted small">"Place" asks you a few head-to-head questions and slots the film in. About ${Math.max(1, Math.ceil(Math.log2(ranked.length + 1)))} questions each.</p>
+      <div class="lib-head"><div><h1 style="margin:0">Rankings${dec ? `: ${decadeName(dec)}` : ''}</h1><div class="muted small">${ranked.length} ${label} ranked. Drag to reorder, or use the arrows.${dec ? ' Moving a film here changes its overall spot too.' : ''}</div></div>
+        <div class="row">${dec ? '' : '<button id="byRating">Sort by my rating</button>'}<a class="btn" href="#/studio?f=ranked${dec ? '&d=' + dec : ''}">Export ${dec ? 'this decade' : 'list'}</a></div></div>
+      ${dCount.size ? decadeChips([...dCount.entries()].sort((a, b) => a[0] - b[0]), dec || '', 'data-rdec') : ''}
+      ${unranked.length ? `<div class="card" style="margin-bottom:18px"><h3>Seen but not ranked (${unranked.length})</h3><p class="muted small">"Place" asks you a few head-to-head questions and slots the film in. About ${Math.max(1, Math.ceil(Math.log2(st.ranked.length + 1)))} questions each.</p>
         <div class="stack">${unranked.slice(0, 50).map((m) => `<div class="row"><span class="grow"><a href="#/m/${encodeURIComponent(m.id)}">${esc(m.title)}</a> <span class="muted">(${esc(m.year || '')})${m.rating != null ? ' · ' + m.rating + '/10' : ''}</span></span><button class="btn-sm btn-primary" data-place="${esc(m.id)}">Place</button><button class="btn-sm" data-bottom="${esc(m.id)}">Add to bottom</button></div>`).join('')}</div></div>` : ''}
       ${ranked.length ? `<ol class="rank-list" id="rankList">${ranked.map((m, i) => `
         <li class="rank-item" draggable="true" data-id="${esc(m.id)}">
           <span class="rank-num">${i + 1}</span>
           ${m.poster ? `<img class="thumb" src="${esc(m.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<div class="thumb"></div>'}
           <div><a href="#/m/${encodeURIComponent(m.id)}" style="font-weight:600">${esc(m.title)}</a> <span class="muted small">(${esc(m.year || '')})</span>
-            <div class="muted small">${m.rating != null ? m.rating + '/10' : 'unrated'}${has(m.answers.verdict) ? ' · ' + esc(m.answers.verdict.slice(0, 90)) : ''}</div></div>
-          <div class="acts"><span class="handle" title="Drag">⋮⋮</span><button data-up="${i}" aria-label="Move up">↑</button><button data-down="${i}" aria-label="Move down">↓</button><button data-move="${i}" title="Move to position">#</button><button data-unrank="${i}" aria-label="Remove from ranking">×</button></div>
-        </li>`).join('')}</ol>` : '<div class="empty">No rankings yet. Mark films as seen, then place them here.</div>'}`;
-    const redo = () => { saveSettings(); routes.rank(); };
-    $$('[data-place]').forEach((b) => (b.onclick = () => placeByComparison(S.movies.get(b.dataset.place), routes.rank)));
+            <div class="muted small">${dec ? `#${shownIdx[i] + 1} overall · ` : (decadeOf(m) ? `<span class="dtag">${decadeName(decadeOf(m))}</span>` : '')}${m.rating != null ? m.rating + '/10' : 'unrated'}${has(m.answers.verdict) ? ' · ' + esc(m.answers.verdict.slice(0, 90)) : ''}</div></div>
+          <div class="acts"><span class="handle" title="Drag">⋮⋮</span><button data-up="${i}" aria-label="Move up">↑</button><button data-down="${i}" aria-label="Move down">↓</button>${dec ? '' : `<button data-move="${i}" title="Move to position">#</button>`}<button data-unrank="${i}" aria-label="Remove from ranking">×</button></div>
+        </li>`).join('')}</ol>` : `<div class="empty">${dec ? `No ranked ${decadeName(dec)} films yet.` : 'No rankings yet. Mark films as seen, then place them here.'}</div>`}`;
+    const redo = () => { saveSettings(); routes.rank(r); };
+    const swap = (a, b) => { const A = shownIdx[a], B = shownIdx[b]; [st.ranked[A], st.ranked[B]] = [st.ranked[B], st.ranked[A]]; };
+    $$('[data-rdec]').forEach((b) => (b.onclick = () => { location.hash = '#/rank' + (b.dataset.rdec ? '?d=' + b.dataset.rdec : ''); }));
+    centerDecade();
+    $$('[data-place]').forEach((b) => (b.onclick = () => placeByComparison(S.movies.get(b.dataset.place), () => routes.rank(r))));
     $$('[data-bottom]').forEach((b) => (b.onclick = () => { st.ranked.push(b.dataset.bottom); redo(); }));
-    $$('[data-up]').forEach((b) => (b.onclick = () => { const i = +b.dataset.up; if (i > 0) { [st.ranked[i - 1], st.ranked[i]] = [st.ranked[i], st.ranked[i - 1]]; redo(); } }));
-    $$('[data-down]').forEach((b) => (b.onclick = () => { const i = +b.dataset.down; if (i < st.ranked.length - 1) { [st.ranked[i + 1], st.ranked[i]] = [st.ranked[i], st.ranked[i + 1]]; redo(); } }));
-    $$('[data-unrank]').forEach((b) => (b.onclick = () => { st.ranked.splice(+b.dataset.unrank, 1); redo(); }));
+    $$('[data-up]').forEach((b) => (b.onclick = () => { const i = +b.dataset.up; if (i > 0) { swap(i - 1, i); redo(); } }));
+    $$('[data-down]').forEach((b) => (b.onclick = () => { const i = +b.dataset.down; if (i < shownIdx.length - 1) { swap(i + 1, i); redo(); } }));
+    $$('[data-unrank]').forEach((b) => (b.onclick = () => { st.ranked.splice(shownIdx[+b.dataset.unrank], 1); redo(); }));
     $$('[data-move]').forEach((b) => (b.onclick = () => {
       const i = +b.dataset.move;
       const to = parseInt(prompt(`Move to position (1 to ${st.ranked.length})`, i + 1), 10);
@@ -786,7 +856,7 @@
       st.ranked.splice(Math.min(to - 1, st.ranked.length), 0, id);
       redo();
     }));
-    $('#byRating').onclick = async () => {
+    if ($('#byRating')) $('#byRating').onclick = async () => {
       if (!await confirmBox('Re-sort all seen films by your rating? Ties keep their current order. Films without a rating go to the bottom.', 'Re-sort')) return;
       const seen = [...S.movies.values()].filter((m) => m.status === 'seen');
       const cur = (id) => { const i = st.ranked.indexOf(id); return i < 0 ? 1e9 : i; };
@@ -849,8 +919,10 @@
       text = films.length ? HLX.Export.theme(lensId, films) : `No films tagged with this lens yet. Tag films on their pages, then come back.`;
     } else if (f === 'ranked') {
       const n = parseInt(r.q.get('n'), 10) || 0;
-      title = 'rankings';
-      text = st.ranked.length ? HLX.Export.rankedList(n) : 'Rank some films first.';
+      const d = parseInt(r.q.get('d'), 10) || 0;
+      title = d ? `rankings-${d}s` : 'rankings';
+      const any = st.ranked.some((id) => !d || decadeOf(S.movies.get(id)) === d);
+      text = any ? HLX.Export.rankedList(n, d) : (d ? `No ranked ${decadeName(d)} films yet.` : 'Rank some films first.');
     } else if (f === 'catalogue') {
       title = 'catalogue';
       text = HLX.Export.catalogueMd(candidates);
@@ -863,6 +935,7 @@
           <div class="field"><label>Format</label><select id="sFmt">${FORMATS.map(([k, l]) => `<option value="${k}" ${k === f ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
           ${fmt[2] === 'film' ? `<div class="field"><label>Film</label><select id="sFilm">${candidates.map((x) => `<option value="${esc(x.id)}" ${x.id === mid ? 'selected' : ''}>${esc(x.title)} (${esc(x.year || '')})${answeredCount(x) ? ` · ${answeredCount(x)} answers` : ''}</option>`).join('') || '<option>No films yet</option>'}</select></div>` : ''}
           ${fmt[2] === 'lens' ? `<div class="field"><label>Lens</label><select id="sLens">${HLX.LENSES.map((l) => `<option value="${l.id}" ${l.id === lensId ? 'selected' : ''}>${esc(l.name)} (${[...S.movies.values()].filter((x) => (x.lenses || []).includes(l.id)).length})</option>`).join('')}</select></div>` : ''}
+          ${f === 'ranked' ? `<div class="field"><label>Decade</label><select id="sD"><option value="">All decades</option>${[...new Set(st.ranked.map((id) => decadeOf(S.movies.get(id))).filter(Boolean))].sort().map((d) => `<option value="${d}" ${String(d) === (r.q.get('d') || '') ? 'selected' : ''}>${decadeName(d)}</option>`).join('')}</select></div>` : ''}
           ${f === 'ranked' ? `<div class="field"><label>How many</label><select id="sN">${[0, 5, 10, 13, 25, 31, 50, 100].map((n) => `<option value="${n}" ${String(n) === (r.q.get('n') || '0') ? 'selected' : ''}>${n ? 'Top ' + n : 'All'}</option>`).join('')}</select></div>` : ''}
           ${f === 'blog' ? `<label><input type="checkbox" id="oSp" ${opts.spoilers ? 'checked' : ''}> Spoiler warning before the scene</label><label><input type="checkbox" id="oFb" ${opts.factbox ? 'checked' : ''}> Include film fact box</label><label><input type="checkbox" id="oSc" ${opts.scores ? 'checked' : ''}> Include scores</label>` : ''}
           ${m && fmt[2] === 'film' ? `<a class="btn" href="#/m/${encodeURIComponent(m.id)}">← Back to ${esc(m.title)}</a>` : ''}
@@ -905,6 +978,7 @@
     if ($('#sFilm')) $('#sFilm').onchange = (e) => setQ('m', e.target.value);
     if ($('#sLens')) $('#sLens').onchange = (e) => setQ('l', e.target.value);
     if ($('#sN')) $('#sN').onchange = (e) => setQ('n', e.target.value);
+    if ($('#sD')) $('#sD').onchange = (e) => setQ('d', e.target.value);
     if ($('#oSp')) $('#oSp').onchange = (e) => setQ('sp', e.target.checked ? '1' : '0');
     if ($('#oFb')) $('#oFb').onchange = (e) => setQ('fb', e.target.checked ? '1' : '0');
     if ($('#oSc')) $('#oSc').onchange = (e) => setQ('sc', e.target.checked ? '1' : '0');
@@ -928,6 +1002,12 @@
           <div class="row" style="margin-top:10px"><a class="btn btn-sm" href="#/lens/${l.id}">Films</a><a class="btn btn-sm" href="#/studio?f=theme&l=${l.id}">Compile</a></div></div>`).join('')}</div>`;
   };
 
+  routes.decade = function (r) {
+    lib = Object.assign({}, LIB_DEFAULT, { decade: r.args[0] || '', view: lib.view });
+    lsSet('dl-lib', lib);
+    location.hash = '#/';
+  };
+
   routes.lens = function (r) {
     const l = HLX.LENSES.find((x) => x.id === r.args[0]);
     if (!l) return routes.lenses();
@@ -948,6 +1028,14 @@
     const byDecade = tally(seen.filter((m) => m.year).map((m) => Math.floor(m.year / 10) * 10 + 's')).sort((a, b) => a[0].localeCompare(b[0]));
     const bySub = tally(seen.flatMap((m) => (m.subgenres || []).map(subLabel))).slice(0, 12);
     const byLens = tally(seen.flatMap((m) => (m.lenses || []).map(HLX.Export.lensName))).slice(0, 12);
+    const bestByDecade = [];
+    for (const id of S.settings.ranked) {
+      const m = S.movies.get(id), d = decadeOf(m);
+      if (!d) continue;
+      const hit = bestByDecade.find((x) => x[0] === d);
+      if (hit) hit[2]++; else bestByDecade.push([d, m, 1]);
+    }
+    bestByDecade.sort((a, b) => a[0] - b[0]);
     const byDir = tally(seen.flatMap((m) => m.directors || [])).filter((x) => x[1] > 1).slice(0, 10);
     const byMonth = tally(seen.flatMap((m) => (m.watchDates || []).map((d) => d.slice(0, 7)))).sort((a, b) => a[0].localeCompare(b[0])).slice(-12);
     const ratingDist = tally(rated.map((m) => String(Math.floor(m.rating)))).sort((a, b) => +a[0] - +b[0]);
@@ -971,6 +1059,7 @@
         ${bars(bySub, 'Seen by subgenre')}
         ${bars(byLens, 'Lenses you reach for')}
         ${bars(byDir, 'Directors you keep coming back to')}
+        ${bestByDecade.length ? `<div class="card"><h3>Best of each decade</h3><p class="muted small">Your top-ranked film from every decade you've ranked.</p>${bestByDecade.map(([d, m, n]) => `<div class="row small" style="padding:4px 0"><a class="dtag" href="#/rank?d=${d}">${decadeName(d)}</a><a class="grow" href="#/m/${encodeURIComponent(m.id)}">${esc(m.title)}</a><span class="muted">of ${n}</span></div>`).join('')}</div>` : ''}
         ${gaps.length ? `<div class="card"><h3>Blind spots</h3><p class="muted small">Subgenres where you've seen the smallest share of what's in the library.</p>${gaps.map(([l, s, n]) => `<div class="row small"><span class="grow">${esc(l)}</span><span class="muted">${s} of ${n}</span></div>`).join('')}</div>` : ''}
       </div>
       ${!seen.length ? '<div class="empty">Stats fill in as you mark films seen.</div>' : ''}`;
@@ -982,6 +1071,8 @@
     const counts = { all: S.movies.size, seen: [...S.movies.values()].filter((m) => m.status === 'seen').length };
     $('#main').innerHTML = `
       <h1>Settings</h1>
+      ${syncCardHtml()}
+      ${voiceCardHtml()}
       <div class="card">
         <h2>Import the full catalogue</h2>
         <p>The library starts with ${HLX.SEED.trim().split('\n').length} essentials. Pull every horror film on record and the library grows to tens of thousands. Your ratings and notes are never touched by an import. Re-run any time to pick up new releases.</p>
@@ -1057,6 +1148,8 @@
         <div class="row"><button id="pruneBtn">Remove films I haven't touched</button><button class="btn-danger" id="wipeBtn">Erase everything</button></div>
       </div>`;
 
+    wireSyncCard();
+    wireVoiceCard();
     const saveNow = () => saveSettings().then(() => toast('Saved'));
     const bind = (id, fn) => { $(id).onchange = (e) => { fn(e.target.value); saveNow(); }; };
     bind('#libName', (v) => { st.libraryName = v || 'Dread Ledger'; applyBrand(); });
@@ -1141,7 +1234,7 @@
       routes.settings();
     };
     $('#wipeBtn').onclick = async () => {
-      if (!await confirmBox('Erase every film, rating, ranking, and note in this browser? Download a backup first. This can\'t be undone.', 'Erase everything')) return;
+      if (!await confirmBox(`Erase every film, rating, ranking, and note in this browser? Download a backup first. This can't be undone.${syncCfg ? ' Sync is on, so your synced films come back on the next sync. Disconnect sync first to start this device from scratch.' : ''}`, 'Erase everything')) return;
       await HLX.DB.clearMovies();
       S.movies.clear();
       const keepKey = st.tmdbKey;
@@ -1174,7 +1267,7 @@
       }
     }).then(async () => {
       S.settings.lastImport = `${label}, ${new Date().toLocaleString()}: ${added.toLocaleString()} new, ${updated.toLocaleString()} updated`;
-      await saveSettings();
+      await saveSettings(true);
       $('#ipStatus', el).textContent = `Done. ${added.toLocaleString()} new films, ${updated.toLocaleString()} matched to existing.`;
     }).catch((e) => {
       log('Stopped: ' + e.message);
@@ -1192,7 +1285,7 @@
     const data = { app: 'dread-ledger', version: 1, exportedAt: new Date().toISOString(), settings: S.settings, movies };
     download(`dread-ledger-${lite ? 'my-films' : 'backup'}-${today()}.json`, JSON.stringify(data), 'application/json');
     S.settings.lastBackup = Date.now();
-    await saveSettings();
+    await saveSettings(true);
     renderBanner();
   }
 
@@ -1209,6 +1302,7 @@
         const cur = S.movies.get(m.id);
         if (!cur || (m.updatedAt || 0) > (cur.updatedAt || 0)) { S.movies.set(m.id, Object.assign(newMovie({}), m)); n++; }
       }
+      markPersonal();
       await HLX.DB.putMany([...S.movies.values()]);
       if (data.settings && Array.isArray(data.settings.ranked)) {
         const seenIds = new Set(S.settings.ranked);
@@ -1222,8 +1316,9 @@
       await HLX.DB.clearMovies();
       S.movies.clear();
       for (const m of data.movies) S.movies.set(m.id, Object.assign(newMovie({}), m));
+      markPersonal();
       await HLX.DB.putMany([...S.movies.values()]);
-      S.settings = Object.assign(DEFAULT_SETTINGS(), data.settings || {});
+      S.settings = Object.assign(DEFAULT_SETTINGS(), data.settings || {}, { updatedAt: Date.now() });
       await saveSettings();
       rebuildIndex();
       applyBrand();
@@ -1245,7 +1340,7 @@
       if (d && !m.watchDates.includes(d)) { m.watchDates.push(d); m.watchDates.sort(); }
       if (r.Rating && m.rating == null) m.rating = Math.round(parseFloat(r.Rating) * 2 * 2) / 2;
       if (r.Review && !has(m.critique)) m.critique = r.Review;
-      saveMovie(m, true);
+      saveMovie(m);
     }
     toast(`Letterboxd: ${matched} matched, ${added} added. All marked seen.`, 4000);
     routes.settings();
@@ -1254,6 +1349,380 @@
   function applyBrand() {
     $('#brandName').textContent = S.settings.libraryName || 'Dread Ledger';
     document.title = S.settings.libraryName || 'Dread Ledger';
+  }
+
+
+  // ---------- Sync across devices (private GitHub repo) ----------
+  // Only films you've touched sync. Each device imports the big catalogue itself.
+  // Conflicts resolve per film: the most recently edited version wins.
+  const SYNC_KEYS = ['libraryName', 'authorName', 'authorBio', 'blogName', 'showName', 'tmdbKey', 'template', 'scoreDims', 'ranked', 'voice', 'updatedAt'];
+  let syncCfg = null;
+  let tombstones = {};
+  let syncing = false, syncAgain = false;
+  const scheduleSync = debounce(() => runSync(), 8000);
+
+  function hasPersonalData(m) {
+    return m.status !== 'unseen' || m.rating != null || (m.watchDates || []).length || (m.lenses || []).length ||
+      Object.values(m.answers || {}).some(has) || Object.values(m.lensNotes || {}).some(has) ||
+      has(m.critique) || has(m.contentNotes) || has(m.personalNotes) || has(m.publishedUrl) ||
+      ['manual', 'letterboxd', 'wikipedia'].includes(m.source);
+  }
+
+  // Films saved before sync existed have no "personal" flag yet.
+  function markPersonal() {
+    const ranked = new Set(S.settings ? S.settings.ranked : []);
+    let n = 0;
+    for (const m of S.movies.values()) {
+      if (!m.personal && (hasPersonalData(m) || ranked.has(m.id))) { m.personal = true; pendingSaves.set(m.id, m); n++; }
+    }
+    return n;
+  }
+
+  function defaultDevice() {
+    const ua = navigator.userAgent;
+    return /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows PC' : 'Browser';
+  }
+
+  function defaultSyncRepo() {
+    const h = location.hostname;
+    return h.endsWith('.github.io') ? h.split('.')[0] + '/-dread-ledger-data' : '';
+  }
+
+  // The repo this app is served from: seany420.github.io/dread-ledger/ is seany420/dread-ledger.
+  function appRepo() {
+    const h = location.hostname;
+    if (!h.endsWith('.github.io')) return '';
+    const seg = location.pathname.split('/').filter(Boolean)[0];
+    return h.split('.')[0] + '/' + (seg || h);
+  }
+
+  // A data repo has to be private and can't be a website. Syncing into the app's own repo
+  // once made it private, which took the app offline, and wrote notes into its history.
+  function dataRepoProblem(repo, info) {
+    if (appRepo() && repo.toLowerCase() === appRepo().toLowerCase()) {
+      return `${repo} is the repo the app itself runs from, not your data repo. Disconnect this device and connect it to your private data repo instead.`;
+    }
+    if (info && info.has_pages) return `${repo} publishes a website (GitHub Pages), so it can't hold your notes. Disconnect this device and connect it to your private data repo instead.`;
+    if (info && !info.private) return `${repo} is public, so anyone could read your notes. Sync is paused. Make it private, or disconnect and connect your private data repo.`;
+    return '';
+  }
+  let syncRepoChecked = '';
+
+  function setSyncStatus(text, state) {
+    const el = $('#syncStatus');
+    if (!el) return;
+    el.hidden = !syncCfg;
+    el.textContent = text;
+    el.dataset.state = state || '';
+  }
+
+  function syncPayload() {
+    const settings = {};
+    for (const k of SYNC_KEYS) settings[k] = S.settings[k];
+    const movies = [...S.movies.values()].filter((m) => m.personal).sort((a, b) => (a.id < b.id ? -1 : 1)).map((m) => {
+      const c = Object.assign({}, m);
+      delete c.autoTried;
+      return c;
+    });
+    const tomb = Object.fromEntries(Object.entries(tombstones).sort());
+    return { app: 'dread-ledger', version: 1, settings, movies, tombstones: tomb };
+  }
+
+  async function mergeRemote(data, firstSync) {
+    let changed = 0;
+    const toPut = [];
+    for (const [id, ts] of Object.entries(data.tombstones || {})) {
+      if (!tombstones[id] || tombstones[id] < ts) tombstones[id] = ts;
+      const m = S.movies.get(id);
+      if (m && (m.updatedAt || 0) <= ts) {
+        S.movies.delete(id);
+        await HLX.DB.del(id);
+        S.settings.ranked = S.settings.ranked.filter((x) => x !== id);
+        changed++;
+      }
+    }
+    for (const r of data.movies || []) {
+      if (!r || !r.id || (tombstones[r.id] && tombstones[r.id] >= (r.updatedAt || 0))) continue;
+      const local = S.movies.get(r.id);
+      if (!local) {
+        const next = Object.assign(newMovie({}), r);
+        // Same film under a different id (imported from a different source on this device).
+        const twin = findExisting(r);
+        if (twin && twin.id !== r.id) {
+          applyInfo(next, twin, false);
+          if (!twin.personal) { S.movies.delete(twin.id); await HLX.DB.del(twin.id); }
+        }
+        S.movies.set(next.id, next);
+        toPut.push(next);
+        changed++;
+      } else if (!local.personal || (r.updatedAt || 0) > (local.updatedAt || 0)) {
+        // A film you never touched on this device always takes the synced version, however old.
+        if (local.personal === r.personal && local.updatedAt === r.updatedAt) continue;
+        const next = Object.assign(newMovie({}), r);
+        applyInfo(next, local, false);
+        S.movies.set(next.id, next);
+        toPut.push(next);
+        changed++;
+      }
+    }
+    if (toPut.length) await HLX.DB.putMany(toPut);
+    const rs = data.settings || {};
+    const localRanked = S.settings.ranked.slice();
+    const localKey = S.settings.tmdbKey;
+    if ((rs.updatedAt || 0) > (S.settings.updatedAt || 0)) {
+      for (const k of SYNC_KEYS) if (rs[k] !== undefined) S.settings[k] = rs[k];
+      S.settings.voice = Object.assign({}, HLX.DEFAULT_VOICE, S.settings.voice || {});
+      if (!S.settings.tmdbKey && localKey) S.settings.tmdbKey = localKey;
+      applyBrand();
+      changed++;
+    }
+    if (firstSync) {
+      // First time this device joins: keep rankings from both sides instead of letting one overwrite the other.
+      const merged = [...S.settings.ranked];
+      for (const id of [...(rs.ranked || []), ...localRanked]) if (!merged.includes(id)) merged.push(id);
+      S.settings.ranked = merged;
+    }
+    applyQuestionSet();
+    await HLX.DB.setMeta('settings', S.settings);
+    await HLX.DB.setMeta('tombstones', tombstones);
+    if (changed) rebuildIndex();
+    return changed;
+  }
+
+  async function saveSyncCfg() {
+    await HLX.DB.setMeta('sync', syncCfg);
+  }
+
+  function softRerender() {
+    const a = document.activeElement;
+    if (a && /^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName)) return;
+    if (!$('#modal').hidden) return;
+    if (HLX.Dictation && HLX.Dictation.active()) return;
+    const y = window.scrollY;
+    const r = parseHash();
+    (routes[r.name] || routes.library)(r);
+    renderBanner();
+    window.scrollTo(0, y);
+  }
+
+  async function runSync(opts = {}) {
+    if (!syncCfg || !syncCfg.repo || !syncCfg.token) return { ok: false };
+    if (syncing) { syncAgain = true; return { ok: false, busy: true }; }
+    syncing = true;
+    setSyncStatus('Syncing...', 'busy');
+    let result = { ok: true, changed: 0 };
+    try {
+      await flushNow();
+      if (syncRepoChecked !== syncCfg.repo) {
+        const problem = dataRepoProblem(syncCfg.repo, await HLX.GitHubStore.repoInfo(syncCfg));
+        if (problem) { const e = new Error(problem); e.plain = true; throw e; }
+        syncRepoChecked = syncCfg.repo;
+      }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const remote = await HLX.GitHubStore.read(syncCfg);
+        const firstSync = !syncCfg.lastSync;
+        let remoteBody = null;
+        if (remote.text) {
+          const data = JSON.parse(remote.text);
+          result.changed += await mergeRemote(data, firstSync);
+          delete data.savedAt; delete data.device;
+          remoteBody = JSON.stringify(data);
+        }
+        const payload = syncPayload();
+        const body = JSON.stringify(payload);
+        if (body === remoteBody) { syncCfg.sha = remote.sha; break; }
+        try {
+          syncCfg.sha = await HLX.GitHubStore.write(Object.assign({}, syncCfg, {
+            text: JSON.stringify(Object.assign({ savedAt: new Date().toISOString(), device: syncCfg.device }, payload), null, 1),
+            sha: remote.sha,
+            message: `Sync from ${syncCfg.device || 'a device'}: ${payload.movies.length} films`
+          }));
+          result.pushed = true;
+          break;
+        } catch (e) {
+          if ((e.status === 409 || e.status === 422) && attempt < 2) continue;
+          throw e;
+        }
+      }
+      syncCfg.lastSync = Date.now();
+      syncCfg.lastError = '';
+      await saveSyncCfg();
+      setSyncStatus('Synced ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }), 'ok');
+      if (result.changed && !opts.noRender) softRerender();
+    } catch (e) {
+      result = { ok: false, error: e.plain ? e.message : HLX.GitHubStore.explain(e) };
+      syncCfg.lastError = result.error;
+      await saveSyncCfg();
+      setSyncStatus('Sync failed', 'error');
+    } finally {
+      syncing = false;
+      if (syncAgain) { syncAgain = false; setTimeout(() => runSync(), 500); }
+    }
+    return result;
+  }
+
+  // Walks through each way a token can fail and says which one it was.
+  async function connectSync(repo, token, device) {
+    const G = HLX.GitHubStore;
+    repo = repo.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, '');
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Repo should look like yourname/-dread-ledger-data.');
+    token = G.cleanToken(token);
+    if (!token) throw new Error('Paste your GitHub token.');
+    if (!/^(github_pat_|ghp_)/.test(token)) {
+      throw new Error(`That doesn't look like a token. GitHub tokens start with "github_pat_" (or "ghp_" for classic ones). Yours starts with "${token.slice(0, 6)}". Copy the long code GitHub shows right after you click Generate, not the token's name.`);
+    }
+    let me;
+    try { me = await G.user(token); }
+    catch (e) {
+      if (e.status === 401) throw new Error(`GitHub says this token isn't valid. It's ${token.length} characters long; a full one is usually 93. It may have been cut off when copying, or it expired. Generate a new one and use GitHub's copy button next to it.`);
+      throw new Error(G.explain(e));
+    }
+    let info;
+    try { info = await G.repoInfo({ repo, token }); }
+    catch (e) {
+      if (e.status !== 404) throw new Error(G.explain(e));
+      let seen = [];
+      try { seen = await G.visibleRepos(token); } catch (e2) { /* fall through */ }
+      if (!seen.length) throw new Error(`The token works (signed in as ${me.login}) but can't see any repositories. Edit the token on GitHub: Repository access > Only select repositories > choose -dread-ledger-data, then save. No need to paste it again.`);
+      const candidates = seen.filter((r) => !dataRepoProblem(r.name, { private: r.private }));
+      const close = candidates.find((r) => /ledger-data/i.test(r.name)) || candidates.find((r) => /ledger/i.test(r.name));
+      throw new Error(`The token works (signed in as ${me.login}) but can't see ${repo}. It can see: ${seen.slice(0, 6).map((r) => r.name).join(', ')}. ${close ? `If your data repo is ${close.name}, type that in the repo box.` : ''} Otherwise edit the token's Repository access to include ${repo}.`);
+    }
+    if (appRepo() && repo.toLowerCase() === appRepo().toLowerCase()) throw new Error(`${repo} is the repo this app runs from. Don't make it private: that takes the app offline. Type your data repo instead (it's the private one, usually ${me.login}/-dread-ledger-data).`);
+    if (info.has_pages) throw new Error(`${repo} publishes a website (GitHub Pages), so your notes would end up next to it. Use your private data repo instead.`);
+    if (!info.private) throw new Error(`${repo} is public, so anyone could read your notes. If it's your data repo, make it private (repo Settings > Danger Zone > Change visibility) and try again.`);
+    if (info.permissions && info.permissions.push === false) throw new Error(`The token can read ${repo} but can't write to it. Edit the token: Permissions > Contents > Read and write.`);
+    syncCfg = { repo, token, device: device.trim() || defaultDevice(), lastSync: null, sha: null, lastError: '' };
+    await saveSyncCfg();
+    const r = await runSync();
+    if (!r.ok) {
+      syncCfg = null;
+      await HLX.DB.setMeta('sync', null);
+      setSyncStatus('', '');
+    }
+    return r;
+  }
+
+  async function disconnectSync() {
+    syncCfg = null;
+    await HLX.DB.setMeta('sync', null);
+    setSyncStatus('', '');
+  }
+
+  function syncCardHtml() {
+    if (syncCfg) {
+      return `<div class="card" id="sync">
+        <h2>Sync across devices</h2>
+        <p>Syncing with <a href="https://github.com/${esc(syncCfg.repo)}/commits" target="_blank" rel="noopener">${esc(syncCfg.repo)}</a> as <strong>${esc(syncCfg.device)}</strong>.
+          ${syncCfg.lastSync ? 'Last synced ' + new Date(syncCfg.lastSync).toLocaleString() + '.' : 'Not synced yet.'}</p>
+        ${syncCfg.lastError ? `<p style="color:var(--accent)">${esc(syncCfg.lastError)}</p>` : ''}
+        <p class="small muted">Syncs when you open the app, a few seconds after you edit, and when you switch away. Every sync is saved as a commit, so the repo's history is a dated backup of everything you've written.</p>
+        <div class="row"><button class="btn-primary" id="syncNow">Sync now</button><button class="btn-ghost" id="syncOff">Disconnect this device</button></div>
+      </div>`;
+    }
+    return `<div class="card" id="sync">
+      <h2>Sync across devices</h2>
+      <p>Right now your notes live only in this browser. Connect a <strong>private</strong> GitHub repo and every device you connect shares the same library.</p>
+      <ol class="small" style="padding-left:20px">
+        <li>On GitHub, create a new repository named <strong>-dread-ledger-data</strong>. Set it to <strong>Private</strong> and check "Add a README".</li>
+        <li>Make a token at <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens/new</a>:
+          name it "Dread Ledger", pick an expiration (up to a year), set Repository access to <strong>Only select repositories</strong> and choose -dread-ledger-data, then under Permissions add <strong>Contents</strong> and set it to <strong>Read and write</strong>. Generate and copy it.</li>
+        <li>Paste it below and connect. Do steps 2 and 3 on each device. Making a second token is fine.</li>
+      </ol>
+      <div class="field"><label>Private repo</label><input id="syncRepo" value="${esc(defaultSyncRepo())}" placeholder="yourname/-dread-ledger-data" autocapitalize="off" autocorrect="off"></div>
+      <div class="field"><label>Token</label><input id="syncToken" type="password" placeholder="github_pat_..." autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+      <div class="field"><label>This device's name</label><input id="syncDevice" value="${esc(defaultDevice())}"></div>
+      <div class="row"><button class="btn-primary" id="syncConnect">Connect and sync</button><span class="small muted" id="syncMsg"></span></div>
+      <p class="small muted" style="margin-top:10px">The token stays on this device. It can only touch that one repo.</p>
+    </div>`;
+  }
+
+  function wireSyncCard() {
+    const c = $('#syncConnect');
+    if (c) c.onclick = async () => {
+      c.disabled = true;
+      $('#syncMsg').textContent = 'Connecting...';
+      try {
+        const r = await connectSync($('#syncRepo').value, $('#syncToken').value, $('#syncDevice').value);
+        if (!r.ok) throw new Error(r.error || 'Sync failed');
+        toast(r.changed ? 'Connected. Pulled your library from the other device.' : 'Connected and synced.', 4000);
+        routes.settings();
+      } catch (e) {
+        c.disabled = false;
+        $('#syncMsg').textContent = e.message;
+        $('#syncMsg').style.color = 'var(--accent)';
+      }
+    };
+    const n = $('#syncNow');
+    if (n) n.onclick = async () => {
+      n.disabled = true; n.textContent = 'Syncing...';
+      const r = await runSync({ noRender: true });
+      toast(r.ok ? (r.changed ? `Synced. ${r.changed} update${r.changed === 1 ? '' : 's'} pulled in.` : 'Synced. Everything matches.') : r.error || 'Sync failed', 4000);
+      routes.settings();
+    };
+    const off = $('#syncOff');
+    if (off) off.onclick = async () => {
+      if (!await confirmBox('Disconnect this device? Your library stays here. It just stops syncing, and the token is removed from this device.', 'Disconnect')) return;
+      await disconnectSync();
+      routes.settings();
+    };
+  }
+
+  // ---------- Voice and microphone ----------
+  function voiceCardHtml() {
+    const D = HLX.Dictation;
+    if (!D) return '';
+    return `<div class="card" id="voice">
+      <h2>Voice and microphone</h2>
+      <p class="small">Which mic the app listens through, and whether Talk it through reads questions out loud. Using Bluetooth glasses or earbuds? Tap <strong>Find microphones</strong>, pick them, then talk and watch the meter.</p>
+      <div class="field"><label for="micSelect">Microphone</label>
+        <div class="row"><select id="micSelect" class="grow"><option value="">Phone's default microphone</option>${D.getMic() ? `<option value="${esc(D.getMic())}" selected>Saved microphone</option>` : ''}</select><button id="micFind">Find microphones</button></div>
+      </div>
+      <div class="row"><button id="micTest">Test this mic</button><span class="small muted" id="micHeard"></span></div>
+      <div class="meter" id="micMeterWrap" hidden><span id="micMeter"></span></div>
+      <label class="row small" style="margin-top:14px;font-weight:400"><input type="checkbox" id="readAloud" ${D.getReadAloud() ? 'checked' : ''}> Read questions out loud in Talk it through</label>
+      <details class="small" style="margin-top:12px"><summary>Glasses or earbuds not picking up?</summary>
+        <ol style="padding-left:20px;margin-top:8px">
+          <li>Make sure they show as <strong>Connected</strong> in iPhone Settings &gt; Bluetooth (connected in their own app isn't always the same thing).</li>
+          <li>Tap Find microphones. If they appear, pick them and test. If they don't appear, iOS isn't offering their mic to Safari.</li>
+          <li>Open Control Center, long-press the audio card, tap the AirPlay icon, and choose them.</li>
+          <li>Still the phone mic? Tap the box, then the keyboard's mic key. iPhone's own dictation uses your headset mic when one is connected.</li>
+        </ol>
+      </details>
+    </div>`;
+  }
+
+  function wireVoiceCard() {
+    const D = HLX.Dictation;
+    if (!D || !$('#micSelect')) return;
+    let test = null;
+    const stopTest = () => {
+      if (test) { test.stop(); test = null; }
+      if ($('#micMeterWrap')) $('#micMeterWrap').hidden = true;
+      if ($('#micTest')) $('#micTest').textContent = 'Test this mic';
+    };
+    $('#micFind').onclick = async () => {
+      try {
+        const mics = await D.listMics();
+        const cur = D.getMic();
+        $('#micSelect').innerHTML = '<option value="">Phone\'s default microphone</option>' + mics.filter((m) => m.id && m.id !== 'default').map((m) => `<option value="${esc(m.id)}" ${m.id === cur ? 'selected' : ''}>${esc(m.label)}</option>`).join('');
+        toast(mics.length > 1 ? `Found ${mics.length} microphones.` : 'Only 1 microphone available. Your phone isn\'t offering the Bluetooth mic to the browser yet.', 5000);
+      } catch (e) { toast(e.message || 'Couldn\'t list microphones'); }
+    };
+    $('#micSelect').onchange = (e) => { D.setMic(e.target.value); stopTest(); toast(e.target.value ? 'Saved. Voice typing will listen through this mic.' : 'Using the phone\'s default mic.'); };
+    $('#micTest').onclick = async () => {
+      if (test) return stopTest();
+      try {
+        test = await D.testMic($('#micSelect').value, (lvl) => { const m = $('#micMeter'); if (m) m.style.width = Math.round(lvl * 100) + '%'; });
+        $('#micHeard').textContent = 'Listening through: ' + test.label;
+        $('#micMeterWrap').hidden = false;
+        $('#micTest').textContent = 'Stop test';
+      } catch (e) {
+        $('#micHeard').textContent = 'Couldn\'t open that mic (' + (e.name || e.message) + ').';
+      }
+    };
+    $('#readAloud').onchange = (e) => D.setReadAloud(e.target.checked);
+    window.addEventListener('hashchange', stopTest, { once: true });
   }
 
   // ---------- Theme ----------
@@ -1269,6 +1738,17 @@
   }
 
   // ---------- Boot ----------
+  // Swap a template that still has the retired questions for the shorter list, keeping any custom
+  // questions. Runs on load and after every sync pull, and doesn't change updatedAt, so a device
+  // still synced to the old list switches on its own and never overrides newer settings elsewhere.
+  function applyQuestionSet() {
+    const retired = new Set(HLX.RETIRED_QUESTIONS.map((q) => q.id));
+    if (!S.settings.template.some((q) => retired.has(q.id))) return false;
+    const custom = S.settings.template.filter((q) => !retired.has(q.id) && !HLX.DEFAULT_QUESTIONS.some((d) => d.id === q.id));
+    S.settings.template = [...JSON.parse(JSON.stringify(HLX.DEFAULT_QUESTIONS)), ...custom];
+    return true;
+  }
+
   async function init() {
     initTheme();
     try {
@@ -1279,13 +1759,30 @@
     }
     S.settings = Object.assign(DEFAULT_SETTINGS(), (await HLX.DB.getMeta('settings')) || {});
     S.settings.voice = Object.assign({}, HLX.DEFAULT_VOICE, S.settings.voice || {});
+    if (applyQuestionSet()) await HLX.DB.setMeta('settings', S.settings);
     for (const m of await HLX.DB.all()) S.movies.set(m.id, Object.assign(newMovie({}), m));
+    syncCfg = (await HLX.DB.getMeta('sync')) || null;
+    tombstones = (await HLX.DB.getMeta('tombstones')) || {};
+    if (!S.settings.updatedAt) {
+      // Settings from before sync existed: date them now if they hold real work, so they win over a blank device.
+      S.settings.updatedAt = S.settings.ranked.length ? Date.now() : 0;
+      await HLX.DB.setMeta('settings', S.settings);
+    }
     rebuildIndex();
     await seedIfNeeded();
+    if (markPersonal()) await flushNow();
     applyBrand();
     window.addEventListener('hashchange', render);
     window.addEventListener('beforeunload', () => { if (pendingSaves.size) HLX.DB.putMany([...pendingSaves.values()]); });
+    document.addEventListener('visibilitychange', () => {
+      if (!syncCfg) return;
+      if (document.visibilityState === 'hidden') runSync({ noRender: true });
+      else if (!syncCfg.lastSync || Date.now() - syncCfg.lastSync > 30000) runSync();
+    });
+    const pill = $('#syncStatus');
+    if (pill) pill.onclick = () => { location.hash = '#/settings'; };
     render();
+    if (syncCfg) runSync();
   }
 
   init();

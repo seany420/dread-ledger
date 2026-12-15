@@ -1,7 +1,7 @@
 // Offline support: serve the app's own files from cache when there's no signal.
 // Network first, so updates pushed to GitHub show up on the next open.
-const CACHE = 'dread-ledger-v1';
-const SHELL = ['./', 'index.html', 'css/styles.css', 'js/seed.js', 'js/lenses.js', 'js/db.js', 'js/sources.js', 'js/export.js', 'js/app.js', 'manifest.webmanifest', 'icons/icon-192.png'];
+const CACHE = 'dread-ledger-v11';
+const SHELL = ['./', 'index.html', 'css/styles.css', 'js/seed.js', 'js/lenses.js', 'js/db.js', 'js/sources.js', 'js/export.js', 'js/sync.js', 'js/app.js', 'js/dictation.js', 'manifest.webmanifest', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

@@ -2,22 +2,35 @@
 // Everything here is a default. Questions and voice rules are editable in Settings.
 window.HL = window.HL || {};
 
+// 7 questions, each asking for something the others don't. Write-ups are built from these.
 HL.DEFAULT_QUESTIONS = [
-  { id: 'gut', label: 'Gut check', prompt: 'Where did this land in your body, and when? Start with the first physical reaction you remember.' },
-  { id: 'context', label: 'Viewing context', prompt: 'Where, when, with whom, and what state were you in going in? Tired, wired, grieving, numb?' },
-  { id: 'premise', label: 'The setup', prompt: 'Spoiler-light setup for someone who hasn\'t seen it. 2 or 3 sentences.' },
+  { id: 'gut', label: 'First hit', prompt: 'Where did it land in your body, and when? Where you watched it and what state you were in, if it mattered.' },
   { id: 'monster', label: 'The monster, really', prompt: 'What is the threat standing in for? Name it in plain language.' },
-  { id: 'scene', label: 'The scene', prompt: 'Which moment did the most work on you, and how did the film pull it off?' },
-  { id: 'coping', label: 'Who copes, who breaks', prompt: 'Track the defenses: denial, avoidance, hypervigilance, gallows humor, bargaining. Who adapts and who collapses?' },
-  { id: 'burnout', label: 'Burnout read', prompt: 'Where do you see exhaustion, cynicism and detachment, or a collapsed sense of efficacy? Who is running on empty, and what keeps them running?' },
-  { id: 'system', label: 'The system', prompt: 'What family, institution, job, or structure fails these people? Who benefits from it staying broken?' },
-  { id: 'nihilism', label: 'Optimistic nihilism', prompt: 'This film\'s universe doesn\'t care. What do the characters build, protect, or enjoy anyway? Does the film let that count?' },
-  { id: 'room', label: 'In the room', prompt: 'If one of these characters walked into your clinic, what would you notice first? What would you say in the first 5 minutes?' },
+  { id: 'scene', label: 'The scene', prompt: 'The one moment that did the most work on you. What happens, and how does the film pull it off?' },
+  { id: 'clinic', label: 'The clinical read', prompt: 'Who is burning out, who copes, who breaks, and what keeps them stuck there? If one of them sat in your exam room, what would you notice first?' },
+  { id: 'survive', label: 'What survives', prompt: 'The universe here doesn\'t care. What do they build, protect, or enjoy anyway, and what can a reader carry into their own week?' },
   { id: 'craft', label: 'Craft', prompt: 'What works and what doesn\'t: sound, pacing, performances, effects, the ending.' },
-  { id: 'takeaway', label: 'Take it home', prompt: 'What can a reader or listener carry into their own week from this film?' },
-  { id: 'verdict', label: 'Verdict', prompt: 'One line. The pull quote.' },
-  { id: 'warnings', label: 'Who should watch', prompt: 'Who should watch, who should skip, and what content notes matter?' }
+  { id: 'verdict', label: 'Verdict', prompt: 'One line, the pull quote. Then who should watch and who should skip.' }
 ];
+
+// The longer list these replaced. Answers to them stay on each film and still count: a merged
+// question with no answer of its own reads the old answers it replaced (HL.MERGED_FROM).
+HL.RETIRED_QUESTIONS = [
+  { id: 'context', label: 'Viewing context' },
+  { id: 'premise', label: 'The setup' },
+  { id: 'coping', label: 'Who copes, who breaks' },
+  { id: 'burnout', label: 'Burnout read' },
+  { id: 'system', label: 'The system' },
+  { id: 'room', label: 'In the room' },
+  { id: 'nihilism', label: 'Optimistic nihilism' },
+  { id: 'takeaway', label: 'Take it home' },
+  { id: 'warnings', label: 'Who should watch' }
+];
+HL.MERGED_FROM = {
+  gut: ['context'],
+  clinic: ['coping', 'burnout', 'system', 'room'],
+  survive: ['nihilism', 'takeaway']
+};
 
 HL.DEFAULT_SCORES = [
   { id: 'dread', label: 'Dread' },
