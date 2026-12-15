@@ -33,7 +33,7 @@ if (!html.includes("navigator.serviceWorker.register('sw.js')")) {
 }
 
 const worker = read('sw.js');
-if (!/const CACHE = ['"]dread-ledger-v\\d+['"]/.test(worker)) failures.push('Service worker cache needs a versioned name');
+if (!/const CACHE = ['"]dread-ledger-v[0-9]+['"]/.test(worker)) failures.push('Service worker cache needs a versioned name');
 for (const file of ['js/sync.js', 'js/app.js']) {
   if (!worker.includes(file)) failures.push(`Service worker shell is missing ${file}`);
 }
