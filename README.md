@@ -17,7 +17,7 @@ Turn on **Settings > Sync across devices** on each device. It saves your library
 - If the same film was edited on 2 devices, the most recent edit wins.
 - Every sync is a commit, so the data repo's history is a dated backup you can roll back to.
 - Only films you've touched sync. Each device imports the full catalogue on its own.
-- The token stays on the device and can only reach that one repo. The app refuses to sync to a public repo.
+- The token stays on the device and can only reach that one repo. Before every remote sync, the app checks that the repository is private, is not the app's own repository, and does not publish a GitHub Pages site.
 
 Without sync, each browser keeps its own copy. You can still move data with **Download full backup** and **Restore backup**.
 
