@@ -583,6 +583,7 @@
       m.imdbId && `<a href="https://www.imdb.com/title/${esc(m.imdbId)}/" target="_blank" rel="noopener">IMDb</a>`,
       m.tmdbId && `<a href="https://www.themoviedb.org/movie/${esc(m.tmdbId)}" target="_blank" rel="noopener">TMDB</a>`,
       m.wikiTitle && `<a href="https://en.wikipedia.org/wiki/${encodeURIComponent(m.wikiTitle.replace(/ /g, '_'))}" target="_blank" rel="noopener">Wikipedia</a>`,
+      `<a href="https://the-horror-archive.netlify.app/api/film?${new URLSearchParams({ imdb: m.imdbId || '', title: m.title })}" target="_blank" rel="noopener">Horror Archive</a>`,
       `<a href="https://letterboxd.com/search/${encodeURIComponent(m.title + ' ' + (m.year || ''))}/" target="_blank" rel="noopener">Letterboxd</a>`,
       `<a href="https://www.justwatch.com/us/search?q=${encodeURIComponent(m.title)}" target="_blank" rel="noopener">Where to stream</a>`,
       `<a href="https://www.doesthedogdie.com/search?q=${encodeURIComponent(m.title)}" target="_blank" rel="noopener">Content warnings</a>`
@@ -812,6 +813,19 @@
     };
     ask();
   }
+
+  // Where links from The Horror Archive land: open the film, or offer to add it.
+  routes.find = function (r) {
+    const q = (k) => r.q.get(k) || '';
+    const m = S.movies.get(q('id')) || findExisting({ title: q('title'), year: parseInt(q('year'), 10) || null, imdbId: q('imdb'), tmdbId: q('tmdb') });
+    if (m) return location.replace('#/m/' + encodeURIComponent(m.id));
+    if (q('id')) { $('#main').innerHTML = `<div class="empty">${esc(q('title') || 'That film')} isn't saved in this browser. Open Dread Ledger from your home screen, or connect sync in <a href="#/settings">Settings</a>.</div>`; return; }
+    history.replaceState(null, '', '#/');
+    routes.library();
+    if (!q('title')) return;
+    addFilmModal(q('title'));
+    $('#afYear').value = q('year');
+  };
 
   routes.rank = function (r) {
     const st = S.settings;
